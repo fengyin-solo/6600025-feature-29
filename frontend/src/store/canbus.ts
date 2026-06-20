@@ -5,6 +5,9 @@ import { parseDbc, decodeCanFrame, DEFAULT_DBC_CONTENT } from '../utils/dbc-pars
 
 let frameIdCounter = 0;
 
+const STORAGE_KEY = 'canbus_capture_session';
+let lastPersistAt = 0;
+
 export const useCanBusStore = defineStore('canbus', () => {
   const frames = ref<CanFrame[]>([]);
   const signals = ref<Map<string, { name: string; data: { time: number; value: number }[] }>>(new Map());
@@ -13,6 +16,9 @@ export const useCanBusStore = defineStore('canbus', () => {
   const filterText = ref('');
   const isCapturing = ref(false);
   const pollInterval = ref<number | null>(null);
+  const captureInterrupted = ref(false);
+  const interruptReason = ref('');
+  const interruptedAt = ref<number | null>(null);
 
   const busStats = ref<BusStats>({
     totalFrames: 0,
@@ -96,6 +102,14 @@ export const useCanBusStore = defineStore('canbus', () => {
       lastUpdate: Date.now()
     };
     frameIdCounter = 0;
+    captureInterrupted.value = false;
+    interruptReason.value = '';
+    interruptedAt.value = null;
+    try {
+      localStorage.removeItem(STORAGE_KEY);
+    } catch {
+      // ignore storage errors
+    }
   }
 
   function loadMockDbc() {
@@ -159,6 +173,9 @@ export const useCanBusStore = defineStore('canbus', () => {
   function startCapture() {
     if (isCapturing.value) return;
     isCapturing.value = true;
+    captureInterrupted.value = false;
+    interruptReason.value = '';
+    interruptedAt.value = null;
 
     // Load mock DBC if not loaded
     if (dbcMessages.value.size === 0) {
@@ -166,8 +183,13 @@ export const useCanBusStore = defineStore('canbus', () => {
     }
 
     pollInterval.value = window.setInterval(() => {
-      const frame = generateMockFrame();
-      addFrame(frame);
+      try {
+        const frame = generateMockFrame();
+        addFrame(frame);
+        persistSession();
+      } catch (err) {
+        handleCaptureError(err);
+      }
     }, 200);
   }
 
@@ -176,6 +198,110 @@ export const useCanBusStore = defineStore('canbus', () => {
     if (pollInterval.value !== null) {
       clearInterval(pollInterval.value);
       pollInterval.value = null;
+    }
+    persistSession(true);
+  }
+
+  function handleCaptureError(error: unknown) {
+    isCapturing.value = false;
+    if (pollInterval.value !== null) {
+      clearInterval(pollInterval.value);
+      pollInterval.value = null;
+    }
+    captureInterrupted.value = true;
+    interruptReason.value = error instanceof Error ? error.message : String(error);
+    interruptedAt.value = Date.now();
+    persistSession(true);
+  }
+
+  function recoverCapture() {
+    captureInterrupted.value = false;
+    interruptReason.value = '';
+    interruptedAt.value = null;
+    startCapture();
+  }
+
+  function dismissRecovery() {
+    captureInterrupted.value = false;
+    interruptReason.value = '';
+    interruptedAt.value = null;
+    persistSession(true);
+  }
+
+  function persistSession(force = false) {
+    const now = Date.now();
+    if (!force && now - lastPersistAt < 1000) return;
+    lastPersistAt = now;
+    try {
+      const payload = {
+        frames: frames.value,
+        busStats: busStats.value,
+        dbcMessages: Array.from(dbcMessages.value.entries()),
+        frameIdCounter,
+        isCapturing: isCapturing.value,
+        captureInterrupted: captureInterrupted.value,
+        interruptReason: interruptReason.value,
+        interruptedAt: interruptedAt.value,
+        savedAt: now
+      };
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // ignore persistence errors (e.g. quota exceeded / private mode)
+    }
+  }
+
+  function rebuildSignals() {
+    signals.value = new Map();
+    for (const frame of frames.value) {
+      const msgDef = dbcMessages.value.get(frame.arbitrationId);
+      if (!msgDef) continue;
+      const decoded = frame.decoded && Object.keys(frame.decoded).length > 0
+        ? frame.decoded
+        : decodeCanFrame(frame, msgDef);
+      frame.decoded = decoded;
+      for (const [name, value] of Object.entries(decoded)) {
+        if (!signals.value.has(name)) {
+          signals.value.set(name, { name, data: [] });
+        }
+        const sig = signals.value.get(name)!;
+        sig.data.push({ time: frame.timestamp, value });
+        if (sig.data.length > 100) {
+          sig.data = sig.data.slice(-100);
+        }
+      }
+    }
+  }
+
+  function loadPersistedSession() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return;
+      const data = JSON.parse(raw);
+
+      if (Array.isArray(data.frames)) {
+        frames.value = data.frames;
+      }
+      if (data.busStats) {
+        busStats.value = data.busStats;
+      }
+      if (Array.isArray(data.dbcMessages)) {
+        dbcMessages.value = new Map(data.dbcMessages);
+      }
+      if (typeof data.frameIdCounter === 'number') {
+        frameIdCounter = data.frameIdCounter;
+      }
+      rebuildSignals();
+
+      // Abnormal interruption: capture was active when the session was last
+      // persisted but never cleanly stopped (e.g. page reload / crash).
+      const wasInterrupted = data.isCapturing === true || data.captureInterrupted === true;
+      if (wasInterrupted) {
+        captureInterrupted.value = true;
+        interruptReason.value = data.interruptReason || '捕获过程异常中断，已保留中断前的数据';
+        interruptedAt.value = data.interruptedAt || data.savedAt || null;
+      }
+    } catch {
+      // ignore corrupted storage
     }
   }
 
@@ -196,6 +322,8 @@ export const useCanBusStore = defineStore('canbus', () => {
     return header + rows;
   }
 
+  loadPersistedSession();
+
   return {
     frames,
     signals,
@@ -204,6 +332,9 @@ export const useCanBusStore = defineStore('canbus', () => {
     filterText,
     busStats,
     isCapturing,
+    captureInterrupted,
+    interruptReason,
+    interruptedAt,
     filteredFrames,
     busLoadPercent,
     addFrame,
@@ -212,6 +343,8 @@ export const useCanBusStore = defineStore('canbus', () => {
     parseAndLoadDbc,
     startCapture,
     stopCapture,
+    recoverCapture,
+    dismissRecovery,
     decodeFrame,
     exportFrames
   };
